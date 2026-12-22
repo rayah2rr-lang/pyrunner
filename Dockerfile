@@ -20,7 +20,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYRUN_LLM_ORDER=openrouter,cloudflare,huggingface,gemini,groq
 
 WORKDIR /app
-COPY pyrunner.py /app/pyrunner.py
+COPY pyrunner.py webui.py /app/
 RUN mkdir -p /data
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
