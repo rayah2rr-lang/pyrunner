@@ -9,6 +9,7 @@ tasks, file upload/download and a stop button that really kills the process.
 
 Auth: a one-time code from the bot (/web). It is his, so nothing is public.
 """
+import hashlib
 import hmac
 import json
 import os
@@ -525,6 +526,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             return self.send_json({"ok": True, "uptime_s": int(time.time() - P.START_TS), "active": len(RUNS),
                                    "secret_source": "env" if (os.environ.get("PYRUN_WEB_SECRET") or "").strip() else "process",
+                                   "secret_fp": hashlib.sha256(secret().encode()).hexdigest()[:8],
                                    "store": bool(P.store is not None and P.store.enabled())})
         if path in ("/", "/index.html"):
             return self.send_text(PAGE, ctype="text/html; charset=utf-8")
