@@ -73,6 +73,8 @@ ALLOW_NET = _env("PYRUN_ALLOW_NET", "1") == "1"
 BOT_USERNAME = _env("PYRUN_BOT_USERNAME", "")
 WEB_URL = _env("PYRUN_WEB_URL", "")
 WEB_PORT = _env_int("PYRUN_WEB_PORT", 0)
+PUBLIC_URL = _env("PYRUN_PUBLIC_URL", "")
+KEEPALIVE_SECONDS = _env_int("PYRUN_KEEPALIVE_SECONDS", 600)
 ALLOW_APT = _env("PYRUN_ALLOW_APT", "1") == "1"
 APT_ALLOWED = {"ffmpeg", "imagemagick", "poppler-utils", "jq", "curl", "wget",
                "tesseract-ocr", "graphviz", "antiword", "catdoc", "p7zip-full",
@@ -182,6 +184,30 @@ STATE_LOCK = threading.Lock()
 def state_path():
     os.makedirs(DATA_DIR, exist_ok=True)
     return os.path.join(DATA_DIR, "state.json")
+
+
+def note_fresh_start():
+    """Say once, in the bot's own output, that a restart reset the local state."""
+    marker = os.path.join(DATA_DIR, "boot.marker")
+    fresh = not os.path.exists(marker)
+    try:
+        with open(marker, "w") as fh:
+            fh.write(str(int(time.time())))
+    except OSError:
+        pass
+    return fresh
+
+
+def announce_restart():
+    """Tell the owner once per cold start that offset/quota/uploads reset."""
+    if not OWNER_ID or not note_fresh_start():
+        return
+    try:
+        tg("sendMessage", chat_id=OWNER_ID, parse_mode="HTML",
+           text=("<i>البوت قام من جديد على السيرفر: عدّاد التشغيل في الساعة وملفات التشغيل "
+                 "اللي كانت مرفوعة اتصفّرت، وأي رسالة كانت في الطريق ممكن تتكرر مرة واحدة.</i>"))
+    except Exception as e:  # noqa: BLE001
+        log("restart notice failed: %s" % e)
 
 
 def load_state():
@@ -1077,6 +1103,20 @@ class Health(BaseHTTPRequestHandler):
         return
 
 
+def keepalive_loop():
+    """Hit our own /health on a schedule: a host that sleeps after idle traffic stays awake."""
+    if not PUBLIC_URL:
+        return
+    url = PUBLIC_URL.rstrip("/") + "/health"
+    while True:
+        time.sleep(KEEPALIVE_SECONDS)
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                r.read(64)
+        except Exception as e:  # noqa: BLE001
+            log("keepalive failed: %s" % e)
+
+
 def start_health():
     port = _env_int("PORT", 0)
     if not port:
@@ -1097,6 +1137,8 @@ def main():
     me = tg("getMe") or {}
     log("bot: @%s (owner=%s public=%s)" % (me.get("username"), OWNER_ID, PUBLIC))
     start_health()
+    threading.Thread(target=keepalive_loop, daemon=True).start()
+    threading.Thread(target=announce_restart, daemon=True).start()
     if WEB_PORT:
         try:
             import webui
