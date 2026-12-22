@@ -318,16 +318,8 @@ gutter();
 # One-time codes (shared with the bot through a file in DATA_DIR)
 # --------------------------------------------------------------------------- #
 
-def codes_path():
-    return os.path.join(P.DATA_DIR, "codes.json")
-
-
-def _push_codes(data):
-    if P.store is not None:
-        try:
-            P.store.queue("data/codes.json", json.dumps(data, ensure_ascii=False).encode("utf-8"))
-        except Exception:  # noqa: BLE001 - a failed push must never break login
-            pass
+CODES = {}            # in memory only, never written to disk or to the store
+CODES_LOCK = threading.Lock()
 
 
 def history_path(uid):
@@ -362,54 +354,47 @@ def add_history(uid, entry):
 
 
 def issue_code(user_id):
+    """A one-time login code. Kept in memory: a restart makes an unused code dead."""
     code = "%06d" % secrets.randbelow(1000000)
     now = time.time()
-    data = {}
-    try:
-        with open(codes_path()) as fh:
-            data = json.load(fh)
-    except Exception:
-        data = {}
-    data = {k: v for k, v in data.items() if v.get("exp", 0) > now}
-    data[code] = {"user": int(user_id), "exp": now + CODE_TTL}
-    with open(codes_path(), "w") as fh:
-        json.dump(data, fh)
-    _push_codes(data)
+    with CODES_LOCK:
+        for k in [k for k, v in CODES.items() if v.get("exp", 0) <= now]:
+            CODES.pop(k, None)
+        CODES[code] = {"user": int(user_id), "exp": now + CODE_TTL}
     return code
 
 
 def consume_code(code):
     now = time.time()
-    try:
-        with open(codes_path()) as fh:
-            data = json.load(fh)
-    except Exception:
-        return None
-    entry = data.get(str(code).strip())
-    if not entry or entry.get("exp", 0) <= now:
-        return None
-    data.pop(str(code).strip(), None)
-    with open(codes_path(), "w") as fh:
-        json.dump(data, fh)
-    _push_codes(data)
-    return entry["user"]
+    key = str(code).strip()
+    with CODES_LOCK:
+        entry = CODES.get(key)
+        if not entry or entry.get("exp", 0) <= now:
+            return None
+        CODES.pop(key, None)
+        return entry["user"]
+
+
+_WEB_SECRET = ""
 
 
 def secret():
-    path = os.path.join(P.DATA_DIR, "web.secret")
-    try:
-        with open(path) as fh:
-            return fh.read().strip()
-    except Exception:
-        s = secrets.token_hex(32)
-        with open(path, "w") as fh:
-            fh.write(s)
-        if P.store is not None:
-            try:
-                P.store.queue("data/web.secret", s.encode("utf-8"))
-            except Exception:  # noqa: BLE001
-                pass
-        return s
+    """Cookie signing key.
+
+    PYRUN_WEB_SECRET comes from the host's environment, so it survives a restart
+    without ever being written to the store or to git. Without it the key is
+    per-process: the bot still works, and a restart asks for a new login code.
+    """
+    global _WEB_SECRET
+    if _WEB_SECRET:
+        return _WEB_SECRET
+    env = (os.environ.get("PYRUN_WEB_SECRET") or "").strip()
+    if env:
+        _WEB_SECRET = env
+    else:
+        _WEB_SECRET = secrets.token_hex(32)
+        P.log("web secret: PYRUN_WEB_SECRET is not set, using a per-process key")
+    return _WEB_SECRET
 
 
 def make_cookie(user_id):
