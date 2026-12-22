@@ -36,6 +36,11 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+try:                       # durable state lives in store.py; the bot runs without it
+    import store
+except Exception:          # noqa: BLE001
+    store = None
+
 # --------------------------------------------------------------------------- #
 # Configuration (all through the environment; nothing secret lives in the code)
 # --------------------------------------------------------------------------- #
@@ -198,14 +203,14 @@ def note_fresh_start():
     return fresh
 
 
-def announce_restart():
-    """Tell the owner once per cold start that offset/quota/uploads reset."""
-    if not OWNER_ID or not note_fresh_start():
+def announce_restart(restored=True, note=""):
+    """Tell the owner once per cold start, and only when state did NOT come back."""
+    if not OWNER_ID or not note_fresh_start() or restored:
         return
     try:
         tg("sendMessage", chat_id=OWNER_ID, parse_mode="HTML",
-           text=("<i>البوت قام من جديد على السيرفر: عدّاد التشغيل في الساعة وملفات التشغيل "
-                 "اللي كانت مرفوعة اتصفّرت، وأي رسالة كانت في الطريق ممكن تتكرر مرة واحدة.</i>"))
+           text=("<i>البوت قام من جديد، ومقدرتش أرجّع الحالة المحفوظة (%s): عدّاد التشغيل "
+                 "وملفات التشغيل ممكن يكونوا اتصفّروا.</i>" % esc(note or "التخزين مش متاح")))
     except Exception as e:  # noqa: BLE001
         log("restart notice failed: %s" % e)
 
@@ -223,6 +228,8 @@ def save_state(st):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(st, fh)
     os.replace(tmp, state_path())
+    if store is not None:
+        store.queue("data/state.json", json.dumps(st, ensure_ascii=False).encode("utf-8"))
 
 
 # --------------------------------------------------------------------------- #
@@ -1039,6 +1046,12 @@ def handle_document(msg):
         tg("sendMessage", chat_id=chat_id, reply_to_message_id=mid, text="التحميل فشل: %s" % esc(str(e)),
            parse_mode="HTML")
         return
+    if store is not None:
+        try:
+            with open(dest, "rb") as fh:
+                store.queue("data/files/%d/%s" % (uid, name), fh.read())
+        except Exception as e:  # noqa: BLE001
+            log("store upload push failed: %s" % e)
     caption = (msg.get("caption") or "").strip()
     if caption.startswith("/run"):
         code = extract_code(caption[4:].strip())
@@ -1134,12 +1147,17 @@ def main():
         log("PYRUN_BOT_TOKEN is missing")
         sys.exit(1)
     os.makedirs(DATA_DIR, exist_ok=True)
+    restored, restored_items, store_note = False, [], "no store configured"
+    if store is not None:
+        restored, restored_items, store_note = store.hydrate(DATA_DIR, log=log)
+        store.start()
+        log("store: %s (repo=%s)" % (store_note, store.REPO if store.enabled() else "-"))
     me = tg("getMe") or {}
     log("bot: @%s (owner=%s public=%s)" % (me.get("username"), OWNER_ID, PUBLIC))
     if not WEB_PORT:
         start_health()
     threading.Thread(target=keepalive_loop, daemon=True).start()
-    threading.Thread(target=announce_restart, daemon=True).start()
+    threading.Thread(target=announce_restart, args=(restored, store_note), daemon=True).start()
     if WEB_PORT:
         try:
             import webui
