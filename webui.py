@@ -309,6 +309,19 @@ async function stopRun(){
   out('\n$ اتطلب الإيقاف\n', 'warn');
 }
 gutter();
+
+// a valid session cookie should skip the code box entirely, including after a
+// restart of the service
+(async () => {
+  try {
+    const r = await fetch('/api/state');
+    if (r.ok) {
+      $('login').classList.add('hidden');
+      $('app').classList.remove('hidden');
+      boot();
+    }
+  } catch (e) {}
+})();
 </script>
 </body>
 </html>
