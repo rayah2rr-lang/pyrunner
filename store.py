@@ -199,7 +199,9 @@ def flush(timeout=20):
 # Hydration: put the stored state back on the local disk at startup
 # --------------------------------------------------------------------------- #
 
-STATE_FILES = ("state.json", "codes.json", "web.secret")
+# Only non-secret state is stored. Login codes stay in memory and the cookie
+# signing key comes from the environment, so neither is ever written to git.
+STATE_FILES = ("state.json",)
 
 
 def hydrate(data_dir, log=print):
