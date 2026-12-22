@@ -73,7 +73,7 @@ ALLOW_NET = _env("PYRUN_ALLOW_NET", "1") == "1"
 BOT_USERNAME = _env("PYRUN_BOT_USERNAME", "")
 WEB_URL = _env("PYRUN_WEB_URL", "")
 WEB_PORT = _env_int("PYRUN_WEB_PORT", 0)
-PUBLIC_URL = _env("PYRUN_PUBLIC_URL", "")
+PUBLIC_URL = _env("PYRUN_PUBLIC_URL", "") or _env("RENDER_EXTERNAL_URL", "")
 KEEPALIVE_SECONDS = _env_int("PYRUN_KEEPALIVE_SECONDS", 600)
 ALLOW_APT = _env("PYRUN_ALLOW_APT", "1") == "1"
 APT_ALLOWED = {"ffmpeg", "imagemagick", "poppler-utils", "jq", "curl", "wget",
@@ -1136,7 +1136,8 @@ def main():
     os.makedirs(DATA_DIR, exist_ok=True)
     me = tg("getMe") or {}
     log("bot: @%s (owner=%s public=%s)" % (me.get("username"), OWNER_ID, PUBLIC))
-    start_health()
+    if not WEB_PORT:
+        start_health()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     threading.Thread(target=announce_restart, daemon=True).start()
     if WEB_PORT:

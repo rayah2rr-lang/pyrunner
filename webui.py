@@ -478,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------- #
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/health":
+            return self.send_json({"ok": True, "uptime_s": int(time.time() - P.START_TS), "active": len(RUNS)})
         if path in ("/", "/index.html"):
             return self.send_text(PAGE, ctype="text/html; charset=utf-8")
         uid = self.user()
