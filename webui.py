@@ -232,6 +232,19 @@ async function boot(){
   window.TASKS = st.tasks;
   if (!window._loaded && st.tasks.length){ loadTask(st.tasks[0].id); window._loaded = 1; }
   files(st.files);
+  if (!window._histShown){ window._histShown = 1; showHistory(st.history || []); }
+}
+function showHistory(list){
+  if (!list.length) return;
+  out('\n$ سجل التشغيلات المحفوظ\n', 'sys');
+  list.slice(-10).forEach(h => {
+    const when = new Date((h.ts || 0) * 1000).toLocaleString('ar-EG');
+    out('\n— ' + when + ' · exit ' + h.exit + ' · ' + h.duration + 's\n', 'warn');
+    const first = (h.code || '').split('\n').slice(0, 3).join('\n> ');
+    out('> ' + first + '\n', 'sys');
+    if (h.output) out(h.output, h.exit === 0 ? 'out' : 'err');
+  });
+  out('\n$ جاهز. الكود اللي فوق هو اللي هيتشغل.\n', 'sys');
 }
 function loadTask(id){
   const t = (window.TASKS||[]).find(x => x.id === id);
@@ -309,6 +322,45 @@ def codes_path():
     return os.path.join(P.DATA_DIR, "codes.json")
 
 
+def _push_codes(data):
+    if P.store is not None:
+        try:
+            P.store.queue("data/codes.json", json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        except Exception:  # noqa: BLE001 - a failed push must never break login
+            pass
+
+
+def history_path(uid):
+    d = os.path.join(P.DATA_DIR, "history")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "%d.json" % int(uid))
+
+
+def load_history(uid, limit=40):
+    try:
+        with open(history_path(uid), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data[-limit:] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def add_history(uid, entry):
+    """Keep the last runs on disk and in the store, so a restart keeps them."""
+    data = load_history(uid, limit=39) + [entry]
+    try:
+        with open(history_path(uid), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return
+    if P.store is not None:
+        try:
+            P.store.queue("data/history/%d.json" % int(uid),
+                          json.dumps(data, ensure_ascii=False).encode("utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def issue_code(user_id):
     code = "%06d" % secrets.randbelow(1000000)
     now = time.time()
@@ -322,6 +374,7 @@ def issue_code(user_id):
     data[code] = {"user": int(user_id), "exp": now + CODE_TTL}
     with open(codes_path(), "w") as fh:
         json.dump(data, fh)
+    _push_codes(data)
     return code
 
 
@@ -338,6 +391,7 @@ def consume_code(code):
     data.pop(str(code).strip(), None)
     with open(codes_path(), "w") as fh:
         json.dump(data, fh)
+    _push_codes(data)
     return entry["user"]
 
 
@@ -350,6 +404,11 @@ def secret():
         s = secrets.token_hex(32)
         with open(path, "w") as fh:
             fh.write(s)
+        if P.store is not None:
+            try:
+                P.store.queue("data/web.secret", s.encode("utf-8"))
+            except Exception:  # noqa: BLE001
+                pass
         return s
 
 
@@ -488,7 +547,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             files = sorted(os.listdir(P.user_files_dir(uid)))
             tasks = [{"id": t[1], "title": t[0], "code": t[2]} for t in TASKS]
-            return self.send_json({"tasks": tasks, "files": files})
+            return self.send_json({"tasks": tasks, "files": files,
+                                   "history": load_history(uid)})
         if path.startswith("/api/download/"):
             name = P.safe_name(urllib.parse.unquote(path.split("/api/download/", 1)[1]))
             p = os.path.join(P.user_files_dir(uid), name)
@@ -552,10 +612,14 @@ class Handler(BaseHTTPRequestHandler):
         with RUNS_LOCK:
             RUNS[rid] = {"queue": q, "proc": None, "user": uid, "cancelled": False}
 
+        chunks = []
+
         def emit(kind, text):
+            chunks.append((kind, text))
             q.put({"type": kind, "text": text})
 
         def work():
+            started = time.time()
             try:
                 res = stream_run(uid, code, emit, rid)
             except Exception as e:  # noqa: BLE001
@@ -566,6 +630,17 @@ class Handler(BaseHTTPRequestHandler):
             q.put({"type": "done", "exit": res["exit"], "duration": res["duration"],
                    "timed_out": res["timed_out"], "files": res["files"]})
             q.put(None)
+            try:
+                add_history(uid, {
+                    "ts": int(started),
+                    "code": code[:4000],
+                    "output": "".join(t for k, t in chunks if k in ("out", "err"))[-6000:],
+                    "exit": res["exit"],
+                    "duration": round(float(res["duration"]), 1),
+                    "timed_out": bool(res["timed_out"]),
+                })
+            except Exception:  # noqa: BLE001
+                pass
 
         threading.Thread(target=work, daemon=True).start()
         return rid
@@ -617,12 +692,22 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             with open(os.path.join(P.user_files_dir(uid), name), "wb") as fh:
                 fh.write(data)
+            if P.store is not None:
+                try:
+                    P.store.queue("data/files/%d/%s" % (int(uid), name), data)
+                except Exception:  # noqa: BLE001
+                    pass
             saved.append(name)
         return self.send_json({"saved": saved,
                                "files": sorted(os.listdir(P.user_files_dir(uid)))})
 
 
 def serve(port):
+    if P.store is not None:
+        try:
+            P.store.start()
+        except Exception:  # noqa: BLE001
+            pass
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     P.log("web terminal on :%d" % port)
