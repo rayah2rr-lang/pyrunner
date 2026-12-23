@@ -12,6 +12,8 @@ says so, instead of pretending the data was saved.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import threading
@@ -130,6 +132,54 @@ def get_json(path, default=None):
 
 def put_json(path, obj):
     return put_bytes(path, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+# Encryption for the one thing that must never sit in git readable: the
+# Telegram session (it is full access to the account). The key comes from the
+# host environment, so a copy in the repo is useless without it.
+# --------------------------------------------------------------------------- #
+
+def _key():
+    k = (os.environ.get("PYRUN_SESSION_KEY") or os.environ.get("PYRUN_WEB_SECRET") or "").strip()
+    return k.encode("utf-8") if k else b""
+
+
+def can_encrypt():
+    return bool(_key())
+
+
+def _keystream(key, nonce, n):
+    out = b""
+    counter = 0
+    while len(out) < n:
+        out += hmac.new(key, nonce + counter.to_bytes(8, "big"), hashlib.sha256).digest()
+        counter += 1
+    return out[:n]
+
+
+def encrypt(data):
+    """HMAC-SHA256 in counter mode, encrypt-then-MAC. No third-party crypto."""
+    key = _key()
+    if not key:
+        raise RuntimeError("no PYRUN_SESSION_KEY / PYRUN_WEB_SECRET set")
+    nonce = os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(data, _keystream(key, nonce, len(data))))
+    tag = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    return b"PYRUNENC1" + nonce + tag + ct
+
+
+def decrypt(blob):
+    key = _key()
+    if not key:
+        raise RuntimeError("no PYRUN_SESSION_KEY / PYRUN_WEB_SECRET set")
+    if not blob.startswith(b"PYRUNENC1") or len(blob) < 41:
+        raise ValueError("not an encrypted blob")
+    nonce, tag, ct = blob[9:25], blob[25:41], blob[41:]
+    want = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, want):
+        raise ValueError("wrong key or corrupted blob")
+    return bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct))))
 
 
 # --------------------------------------------------------------------------- #
