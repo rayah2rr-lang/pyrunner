@@ -183,6 +183,11 @@ PAGE = r"""<!doctype html>
     <label class="chip" for="file">＋ ارفع ملف</label>
     <input id="file" type="file" multiple style="display:none" onchange="upload()">
   </div>
+  <div class="bar">
+    <input id="tgcmd" placeholder="أمر تيليجرام: me · chats · last @user · send @user النص · help"
+           style="flex:1;min-width:200px" onkeydown="if(event.key==='Enter')tgRun()">
+    <button onclick="tgRun()">تيليجرام</button>
+  </div>
   <div class="files" id="files"></div>
   <div class="editor">
     <div class="gutter" id="gutter">1</div>
@@ -302,6 +307,22 @@ async function run(){
     }
   };
   es.onerror = () => { es.close(); $('runbtn').disabled = false; $('stopbtn').disabled = true; };
+}
+async function tgRun(){
+  const raw = $('tgcmd').value.trim();
+  if (!raw) { out('\n$ اكتب أمر تيليجرام الأول، مثال: me\n', 'warn'); return; }
+  if (raw === 'help') {
+    out('\n$ أوامر: me · login-start --phone +20... · login-finish --code 12345 · chats · last @user · ' +
+        'send @user النص · search-username name · search-phone +20... · export @user · media @user · ' +
+        'members @group · join https://t.me/+abc\n', 'sys');
+    return;
+  }
+  const args = raw.split(/\s+/);
+  out('\n$ tg ' + raw + '\n', 'sys');
+  const r = await fetch('/api/tg', {method:'POST', body: JSON.stringify({args})});
+  if (!r.ok) { out('مش قادر أشغّل الأمر: ' + (await r.text()) + '\n', 'err'); return; }
+  const j = await r.json();
+  out((j.text || '') + '\n', j.ok ? 'out' : 'err');
 }
 async function stopRun(){
   if (!current) return;
@@ -589,6 +610,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "quota %d/%d" % (used, limit)}, 429)
             run_id = self.start(code, uid)
             return self.send_json({"run_id": run_id})
+        if path == "/api/tg":
+            try:
+                args = json.loads(self.body() or b"{}").get("args") or []
+            except Exception:
+                return self.send_json({"ok": False, "text": "الأمر مش مفهوم."}, 400)
+            if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                return self.send_json({"ok": False, "text": "الأمر لازم يكون قائمة كلمات."}, 400)
+            ok, text = P.tg_run(uid, args)
+            return self.send_json({"ok": ok, "text": text})
         if path == "/api/upload":
             return self.upload(uid)
         if path.startswith("/api/stop/"):
