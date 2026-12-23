@@ -23,6 +23,7 @@ import os
 import re
 import resource
 import shutil
+import shlex
 import signal
 import socket
 import subprocess
@@ -177,6 +178,112 @@ def tg_send_file(method, chat_id, path, caption="", reply_to=None, field="docume
 def log(msg):
     sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stderr.flush()
+
+
+# --------------------------------------------------------------------------- #
+# Telegram account toolkit (telegram_toolkit.py) — runs as a child process
+# --------------------------------------------------------------------------- #
+
+TOOLKIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telegram_toolkit.py")
+TG_DIR = os.path.join(DATA_DIR, "tg")
+TG_TIMEOUT = _env_int("PYRUN_TG_TIMEOUT", 180)
+
+TG_HELP = ("<b>أوامر تيليجرام</b> (بحسابك إنت، مش البوت)\n"
+           "<code>/tg me</code> — معلومات حسابك\n"
+           "<code>/tg chats --limit 20</code> — قائمة الشاتات\n"
+           "<code>/tg last @user --limit 10</code> — آخر رسائل\n"
+           "<code>/tg send @user النص</code> — تبعت رسالة\n"
+           "<code>/tg search-username name</code> — بحث بيوزر\n"
+           "<code>/tg search-phone +2010...</code> — بحث برقم\n"
+           "<code>/tg export @user --limit 200</code> — تصدير محادثة\n"
+           "<code>/tg media @user --limit 5</code> — تنزيل وسائط\n"
+           "<code>/tg members @group</code> — أعضاء جروب\n"
+           "<code>/tg join https://t.me/+abc</code> — انضمام\n"
+           "أول مرة: <code>/tg login-start --phone +2010...</code> وبعدها "
+           "<code>/tg login-finish --code 12345</code>")
+
+
+def tg_session_path(uid):
+    os.makedirs(TG_DIR, exist_ok=True)
+    return os.path.join(TG_DIR, "%d.session" % int(uid))
+
+
+def tg_restore(uid):
+    """Put the stored, encrypted Telegram session back on disk after a restart."""
+    if store is None or not store.enabled():
+        return False
+    path = tg_session_path(uid)
+    if os.path.exists(path):
+        return True
+    try:
+        blob = store.get_bytes("data/tg/%d.session.enc" % int(uid))
+        if not blob:
+            return False
+        data = store.decrypt(blob)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        log("telegram session restored")
+        return True
+    except Exception as e:  # noqa: BLE001
+        log("telegram session restore failed: %s" % e)
+        return False
+
+
+def tg_push(uid):
+    """Store the session encrypted, so a restart does not cost a new login."""
+    if store is None or not store.enabled():
+        return False
+    path = tg_session_path(uid)
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if not data:
+            return False
+        store.queue("data/tg/%d.session.enc" % int(uid), store.encrypt(data))
+        store.flush(timeout=10)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log("telegram session push failed: %s" % e)
+        return False
+
+
+def tg_run(uid, argv, timeout=None):
+    """Run one toolkit command for this user. Returns (ok, text)."""
+    if not os.path.isfile(TOOLKIT):
+        return False, "أداة تيليجرام مش متسطّبة على السيرفر."
+    if not (os.environ.get("API_ID") or os.environ.get("TELEGRAM_API_ID")):
+        return False, ("محتاج API_ID و API_HASH الأول (من my.telegram.org/apps).\n"
+                       "هاتهم وأنا أحطهم في إعدادات السيرفر، وبعدها الأوامر هتشتغل.")
+    tg_restore(uid)
+    os.makedirs(TG_DIR, exist_ok=True)
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": TG_DIR,
+           "TMPDIR": os.path.join(TG_DIR, "tmp"), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
+           "TG_SESSION": tg_session_path(uid),
+           "TG_DOWNLOAD_DIR": os.path.join(TG_DIR, "downloads")}
+    os.makedirs(env["TMPDIR"], exist_ok=True)
+    for k in ("API_ID", "API_HASH", "TELEGRAM_API_ID", "TELEGRAM_API_HASH"):
+        v = os.environ.get(k)
+        if v:
+            env[k] = v
+    try:
+        proc = subprocess.run([sys.executable, "-u", TOOLKIT, "--session", env["TG_SESSION"]] + list(argv),
+                              cwd=TG_DIR, env=env, capture_output=True, text=True,
+                              timeout=timeout or TG_TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        tg_push(uid)
+        return False, "الأمر خد وقت أطول من %d ثانية واتوقف." % (timeout or TG_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        return False, "مقدرتش أشغّل الأداة: %s" % e
+    tg_push(uid)
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return proc.returncode == 0, out or ("تم." if proc.returncode == 0 else "فشل بدون رسالة.")
 
 
 # --------------------------------------------------------------------------- #
@@ -833,6 +940,27 @@ def handle_command(msg):
            text="وقفت التشغيل." if ok else "مفيش حاجة شغالة دلوقتي.")
         return
 
+    if cmd == "/tg":
+        if not arg:
+            tg("sendMessage", chat_id=chat_id, parse_mode="HTML", reply_to_message_id=mid, text=TG_HELP)
+            return
+
+        def tg_work():
+            try:
+                argv = shlex.split(arg)
+            except ValueError as e:
+                tg("sendMessage", chat_id=chat_id, reply_to_message_id=mid, text="الأمر مش مفهوم: %s" % e)
+                return
+            ok, out = tg_run(uid, argv)
+            body = out if len(out) <= MAX_OUTPUT else out[:MAX_OUTPUT] + "\n… (اتقص)"
+            tg("sendMessage", chat_id=chat_id, parse_mode="HTML", reply_to_message_id=mid,
+               text="<pre>%s</pre>" % esc(body))
+            if not ok:
+                log("tg command failed: %s" % arg[:80])
+
+        threading.Thread(target=tg_work, daemon=True).start()
+        return
+
     if cmd in ("/files", "/list"):
         names = sorted(os.listdir(user_files_dir(uid)))
         tg("sendMessage", chat_id=chat_id, reply_to_message_id=mid,
@@ -1152,6 +1280,8 @@ def main():
         restored, restored_items, store_note = store.hydrate(DATA_DIR, log=log)
         store.start()
         log("store: %s (repo=%s)" % (store_note, store.REPO if store.enabled() else "-"))
+        if OWNER_ID:
+            tg_restore(OWNER_ID)
     me = tg("getMe") or {}
     log("bot: @%s (owner=%s public=%s)" % (me.get("username"), OWNER_ID, PUBLIC))
     if not WEB_PORT:
